@@ -75,7 +75,7 @@ export async function getQualificationLeadsActivity(
         const leads = selected.slice(0, Math.min(legacyLimit, result.config.dailyMessageLimit));
         return { success: true, leads, leadsByStage: Object.fromEntries(STAGE_ORDER.map(stage =>
           [stage, leads.filter(lead => lead.sequence_stage === stage)])), totalChecked,
-          considered: result.totalCandidatesFound, excludedByAssignee: 0, thresholdDate: thresholdIso };
+          considered: result.totalCandidatesFound ?? totalChecked, excludedByAssignee: 0, thresholdDate: thresholdIso };
       }
     }
     return { success: true, leads: selected.slice(0, legacyLimit), leadsByStage: {}, totalChecked,

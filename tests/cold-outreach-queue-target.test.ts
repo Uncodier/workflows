@@ -66,10 +66,108 @@ describe('cold outreach queue target', () => {
     expect(mockActivities.startLeadFollowUpWorkflowActivity.mock.calls.map(([req]) => req.lead_id)).toEqual(['lead-2', 'lead-3', 'lead-4']);
   });
 
+  it('uses validated channels on every page and reports scanned candidates across refills, not a DB total', async () => {
+    mockActivities.getOutreachConfigurationActivity.mockResolvedValue({
+      shouldExecute: true, dailyMessageLimit: 2, availableChannels: ['email', 'whatsapp'],
+    });
+    mockActivities.validateCommunicationChannelsActivity.mockResolvedValue({
+      success: true, hasAnyChannel: true, hasEmailChannel: true, hasWhatsappChannel: false, availableChannels: ['email'],
+    });
+    mockActivities.getProspectionLeadsActivity
+      .mockResolvedValueOnce({ ...page(1, 2, true), leads: [], candidatesScanned: 2 })
+      .mockResolvedValueOnce({ ...page(3, 2, true), candidatesScanned: 2 })
+      .mockResolvedValueOnce({ ...page(5, 2, false), leads: [leads(5, 1)[0], { id: 'lead-6' }], candidatesScanned: 2 });
+    mockActivities.startLeadFollowUpWorkflowActivity.mockResolvedValueOnce({ success: false, error: 'start failed' });
+
+    const result = await dailyProspectionWorkflow({ site_id: 'site' });
+
+    expect(mockActivities.getProspectionLeadsActivity.mock.calls.map(([request]) => request)).toEqual([
+      expect.objectContaining({ page: 0, outreach_channels: ['email'] }),
+      expect.objectContaining({ page: 1, outreach_channels: ['email'], outreach_cursor: cursor(2) }),
+      expect.objectContaining({ page: 2, outreach_channels: ['email'], outreach_cursor: cursor(4) }),
+    ]);
+    expect(result.outreachQueue).toEqual({ target: 2, started: 2, shortfall: 0 });
+    expect(result.paginationInfo).toMatchObject({ totalPagesSearched: 3, candidatesScanned: 6 });
+    expect(result.paginationInfo?.paginationLog).toContainEqual(expect.stringContaining('Page 2: Scanned 2 candidates.'));
+    expect(result.prospectionCriteria).toMatchObject({ pagesSearched: 3 });
+    expect(result.prospectionCriteria).not.toHaveProperty('totalCandidatesInDB');
+    expect(result.channelFilteringInfo?.leadsFilteredOut).toBe(1);
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('Total candidates in DB'));
+  });
+
+  it('reports zero scanned on an empty optimized page without claiming zero candidates in the DB', async () => {
+    mockActivities.validateCommunicationChannelsActivity.mockResolvedValue({
+      success: true, hasAnyChannel: true, hasEmailChannel: true, availableChannels: ['email'],
+    });
+    mockActivities.getProspectionLeadsActivity.mockResolvedValueOnce({ success: true, leads: [], candidatesScanned: 0 });
+
+    const result = await dailyProspectionWorkflow({ site_id: 'site' });
+
+    expect(result.paginationInfo).toMatchObject({ totalPagesSearched: 1, candidatesScanned: 0 });
+    expect(result.prospectionCriteria).not.toHaveProperty('totalCandidatesInDB');
+    expect(result.channelFilteringInfo?.leadsFilteredOut).toBe(0);
+  });
+
+  it.each(['cold-outreach-effective-channels-v1', 'outreach-activity-configuration-v1'])(
+    'preserves legacy selection and counted reporting without %s', async (missingPatch) => {
+      mockPatched.mockImplementation(id => id !== missingPatch);
+      mockActivities.validateCommunicationChannelsActivity.mockResolvedValue({
+        success: true, hasAnyChannel: true, hasEmailChannel: true, availableChannels: ['email'],
+      });
+      mockActivities.getProspectionLeadsActivity.mockResolvedValueOnce({ ...page(1, 2, false), totalCandidatesFound: 8 });
+
+      const result = await dailyProspectionWorkflow({ site_id: 'site' });
+
+      expect(mockActivities.getProspectionLeadsActivity).toHaveBeenCalledTimes(1);
+      expect(mockActivities.getProspectionLeadsActivity.mock.calls[0][0]).not.toHaveProperty('outreach_channels');
+      expect(result.prospectionCriteria).toMatchObject({ totalCandidatesInDB: 8 });
+      expect(result.paginationInfo).not.toHaveProperty('candidatesScanned');
+      expect(result.channelFilteringInfo?.leadsFilteredOut).toBe(6);
+    },
+  );
+
   it('reports a shortfall when the eligible audience runs out', async () => {
     mockActivities.getProspectionLeadsActivity.mockResolvedValueOnce(page(1, 5, false));
     const result = await dailyProspectionWorkflow({ site_id: 'site' });
     expect(result.outreachQueue).toEqual({ target: 100, started: 5, shortfall: 95, reason: 'no_more_pages' });
+  });
+
+  it('scans past ten pages even when earlier batches have no reachable contacts', async () => {
+    mockActivities.getOutreachConfigurationActivity.mockResolvedValue({ shouldExecute: true, dailyMessageLimit: 2 });
+    mockActivities.getProspectionLeadsActivity.mockImplementation(async ({ page: index }) => index < 12
+      ? { ...page(index + 1, 1, true), leads: [] }
+      : page(13, 2, true));
+    const result = await dailyProspectionWorkflow({ site_id: 'site' });
+    expect(result.outreachQueue).toEqual({ target: 2, started: 2, shortfall: 0 });
+    expect(result.paginationInfo).toMatchObject({ totalPagesSearched: 13, maxPagesConfigured: null });
+    expect(mockActivities.getProspectionLeadsActivity).toHaveBeenLastCalledWith(expect.objectContaining({ page: 12, outreach_cursor: cursor(12) }));
+  });
+
+  it('continues past page ten to replace failed starts', async () => {
+    mockActivities.getOutreachConfigurationActivity.mockResolvedValue({ shouldExecute: true, dailyMessageLimit: 2 });
+    mockActivities.getProspectionLeadsActivity.mockImplementation(async ({ page: index }) => index === 0
+      ? page(1, 2, true)
+      : index < 11 ? { ...page(index + 2, 1, true), leads: [] } : page(13, 1, false));
+    mockActivities.startLeadFollowUpWorkflowActivity.mockResolvedValueOnce({ success: false, error: 'start failed' });
+    const result = await dailyProspectionWorkflow({ site_id: 'site' });
+    expect(result.outreachQueue).toEqual({ target: 2, started: 2, shortfall: 0 });
+    expect(result.paginationInfo).toMatchObject({ totalPagesSearched: 12, stoppedReason: 'no_more_pages' });
+  });
+
+  it.each(['missing', 'repeated'])('fails rather than looping when the cursor is %s', async (kind) => {
+    mockActivities.getProspectionLeadsActivity
+      .mockResolvedValueOnce({ ...page(1, 1, true), leads: [] })
+      .mockResolvedValueOnce({ ...page(1, 1, true), nextCursor: kind === 'repeated' ? cursor(1) : undefined });
+    await expect(dailyProspectionWorkflow({ site_id: 'site' })).rejects.toThrow('Outreach pagination cursor did not advance on page 1');
+    expect(mockActivities.getProspectionLeadsActivity).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains the historical default cap when replaying before the scan patch', async () => {
+    mockPatched.mockImplementation(id => id !== 'cold-outreach-scan-until-exhausted-v1');
+    mockActivities.getProspectionLeadsActivity.mockImplementation(async ({ page: index }) => ({ ...page(index + 1, 1, true), leads: [] }));
+    const result = await dailyProspectionWorkflow({ site_id: 'site' });
+    expect(result.outreachQueue).toMatchObject({ reason: 'max_pages_reached' });
+    expect(mockActivities.getProspectionLeadsActivity).toHaveBeenCalledTimes(10);
   });
 
   it('honors explicit run and search safety limits', async () => {

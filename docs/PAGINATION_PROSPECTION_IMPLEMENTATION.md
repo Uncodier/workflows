@@ -1,3 +1,10 @@
+# Alcance de esta referencia
+
+Los ejemplos de 10 páginas de este documento corresponden a la paginación histórica.
+Cold Outreach configurado ya no tiene un tope por defecto: recorre lotes de hasta
+30 registros hasta llenar la cola o agotar los candidatos. Si se indica `maxPages`
+explícitamente, se respeta. Véase [configuración de outreach](./OUTREACH_CONFIGURATION.md).
+
 # Implementación de Paginación en Daily Prospection Workflow
 
 ## Resumen

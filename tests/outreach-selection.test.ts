@@ -1,11 +1,12 @@
 const mockSettings = jest.fn();
 const mockDb = jest.fn();
+const mockRpc = jest.fn();
 const calls: Array<{ table: string; methods: Array<[string, ...any[]]> }> = [];
 jest.mock('../src/temporal/services/supabaseService', () => ({
   getSupabaseService: () => ({ fetchCompleteSettings: mockSettings }),
 }));
 jest.mock('../src/lib/supabase/client', () => ({
-  supabaseServiceRole: { from: (table: string) => {
+  supabaseServiceRole: { rpc: (...args: any[]) => mockRpc(...args), from: (table: string) => {
     const entry = { table, methods: [] as Array<[string, ...any[]]> };
     calls.push(entry);
     const chain: any = {};
@@ -54,6 +55,70 @@ describe('outreach DB selection', () => {
     const result = await getOutreachConfigurationActivity({ site_id: 'site', activity_key: 'leads_initial_cold_outreach' });
     expect(result.shouldExecute).toBe(false);
     expect(calls.every(call => call.table === 'segments')).toBe(true);
+  });
+
+  describe('optimized cold candidate selection', () => {
+    const select = (extra = {}) => selectOutreachLeads({ site_id: 'site', activity: 'leads_initial_cold_outreach',
+      waitMs: 0, effectiveChannels: ['email'], pageSize: 2, ...extra });
+    const row = (id: string) => ({ id, site_id: 'site', status: 'new', created_at: '2026-01-01T00:00:00.123456+00:00', email: `${id}@example.com` });
+
+    it('passes only healthy selected channels, hydrates just the page and resumes without rounding timestamps', async () => {
+      const settings = config({ channel_accounts: { email: ['email'], whatsapp: ['wa'] } });
+      mockSettings.mockResolvedValue([{ ...settings, channels: { ...settings.channels, connections: [
+        { id: 'wa', type: 'whatsapp', status: 'connected', zavu_sender_id: 's' },
+      ] } }]);
+      mockRpc.mockResolvedValueOnce({ data: ['a', 'b', 'c'].map(row), error: null })
+        .mockResolvedValueOnce({ data: [row('c')], error: null });
+      const first = await select();
+      expect(mockRpc).toHaveBeenCalledWith('cold_outreach_candidate_page', { p_site_id: 'site', p_segment_ids: ['segment'],
+        p_channels: ['email'], p_after_created_at: null, p_after_id: null, p_page_size: 2 });
+      expect(first).toMatchObject({ hasMorePages: true, candidatesScanned: 2, nextCursor: { createdAt: row('b').created_at, id: 'b' } });
+      expect(first.leads.map(l => l.id)).toEqual(['a', 'b']);
+      expect(calls.filter(c => c.table === 'messages')).toHaveLength(1);
+      expect(calls.filter(c => c.table === 'tasks')).toHaveLength(1);
+      const next = await select({ page: 1, cursor: first.nextCursor });
+      expect(next).toMatchObject({ hasMorePages: false, candidatesScanned: 1 });
+      expect(mockRpc).toHaveBeenLastCalledWith('cold_outreach_candidate_page', expect.objectContaining({ p_after_id: 'b', p_after_created_at: row('b').created_at }));
+    });
+
+    it('does not widen an empty channel intersection or silently fall back when the RPC fails', async () => {
+      expect((await select({ effectiveChannels: ['telegram'] })).leads).toEqual([]);
+      expect(mockRpc).not.toHaveBeenCalled();
+      mockRpc.mockResolvedValueOnce({ error: { message: 'RPC unavailable' } });
+      await expect(select()).rejects.toThrow('RPC unavailable');
+      expect(calls.every(c => c.table === 'segments')).toBe(true);
+    });
+
+    it('keeps cold maintenance and eligibility checks per contact within a shared batch', async () => {
+      mockRpc.mockResolvedValueOnce({ data: [{ ...row('past-cap'), email: null }, ...['replied', 'pending', 'busy', 'fresh'].map(row)], error: null });
+      const base = mockDb.getMockImplementation()!;
+      mockDb.mockImplementation(entry => {
+        if (entry.table === 'messages') return { data: [
+          ['past-cap', 'assistant', 'sent'], ['past-cap', 'assistant', 'sent'], ['replied', 'user', ''], ['pending', 'assistant', 'pending'],
+        ].map(([lead, role, status], i) => ({ id: `message-${i}`, role, created_at: '2026-01-01T10:00:00Z',
+          custom_data: { status }, conversations: { site_id: 'site', lead_id: lead } })), error: null };
+        if (entry.table === 'tasks') return { data: [{ id: 'active', site_id: 'site', lead_id: 'busy' }], error: null };
+        return base(entry);
+      });
+      const result = await select({ pageSize: 5 });
+      expect(result.leads.map(l => l.id)).toEqual(['fresh']);
+      const updates = calls.filter(c => c.table === 'leads' && c.methods.some(m => m[0] === 'update'));
+      expect(updates).toHaveLength(1);
+      expect(updates[0].methods).toContainEqual(['eq', 'id', 'past-cap']);
+    });
+
+    it('can select a contact by conversation identity alone in the optimized path', async () => {
+      const settings = config({ channel_accounts: { telegram: ['tg'] } });
+      mockSettings.mockResolvedValue([{ ...settings, channels: { connections: [
+        { id: 'tg', type: 'telegram', status: 'connected', zavu_sender_id: 'sender' },
+      ] } }]);
+      mockRpc.mockResolvedValueOnce({ data: [{ ...row('social'), email: null }], error: null });
+      const base = mockDb.getMockImplementation()!;
+      mockDb.mockImplementation(entry => entry.table === 'conversations' ? { data: [{
+        id: 'thread', site_id: 'site', lead_id: 'social', channel: 'telegram', custom_data: { chat_id: '12345' },
+      }], error: null } : base(entry));
+      expect((await select({ effectiveChannels: ['telegram'] })).leads).toMatchObject([{ id: 'social', outreach_channels: ['telegram'] }]);
+    });
   });
 
   it('re-reads Follow Up start time and blocks before any audience or lead work, but scheduling can look ahead', async () => {

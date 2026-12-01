@@ -65,8 +65,21 @@ the selections are configured. Email aliases are not independent connected accou
   limit (bounded by any per-run `maxLeads`). Sales ranking sets priority; the
   workflow uses remaining eligible candidates and resumes pagination to replace
   leads assigned to humans or whose generation workflows could not be started.
+  A page is a database batch of up to 30 candidate records before filtering.
+  Configured Cold Outreach scans until it meets the queue target or exhausts the
+  candidates, unless a caller explicitly supplies `maxPages`. A missing or
+  repeated cursor on a page claiming more records is an error, not exhaustion.
+  The worker intersects the run's healthy outbound channels with the current
+  configuration on every page. For direct channels PostgreSQL preselects rows
+  with the corresponding contact fields; contacts with relevant send history
+  remain visible for the transition to `cold` even without a reachable channel.
+  External channels retain candidates whose only identity may be in a conversation.
+  History, active awareness tasks and external identities are loaded by batch,
+  scoped to the site; final eligibility, cooldown and consent rules still apply.
+  One lookahead row detects the next page without counting the entire audience.
+  Apply the `cold_outreach_candidate_page` migration before deploying the worker.
   `outreachQueue` reports the target, starts and any shortfall, including audience
-  exhaustion, the page safety limit and queue throttling. A workflow start is not
+  exhaustion, an explicit page cap and queue throttling. A workflow start is not
   a generated message or a confirmed delivery; only the delivery policy controls
   the actual shared daily send budget.
 - Configured outreach scheduling calls `nextConfiguredOutreachRun(now, configuration)`;

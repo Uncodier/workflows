@@ -16,9 +16,12 @@ export async function getProspectionLeadsActivity(
   const { site_id, hoursThreshold = 48, maxLeads, page = 0, pageSize = 30 } = options;
   if (options.outreach_activity) {
     const result = await selectOutreachLeads({ site_id, activity: options.outreach_activity,
-      page, pageSize, cursor: options.outreach_cursor, waitMs: hoursThreshold * 60 * 60 * 1000 });
+      page, pageSize, cursor: options.outreach_cursor, waitMs: hoursThreshold * 60 * 60 * 1000,
+      ...(options.outreach_channels !== undefined ? { effectiveChannels: options.outreach_channels } : {}) });
     return { success: true, leads: result.leads, total: result.leads.length, hasMorePages: result.hasMorePages,
-      totalCandidatesFound: result.totalCandidatesFound, currentPage: page, pageSize: result.pageSize, nextCursor: result.nextCursor };
+      ...(result.totalCandidatesFound !== undefined ? { totalCandidatesFound: result.totalCandidatesFound } : {}),
+      ...(result.candidatesScanned !== undefined ? { candidatesScanned: result.candidatesScanned } : {}),
+      currentPage: page, pageSize: result.pageSize, nextCursor: result.nextCursor };
   }
   
   console.log(`🔍 Getting prospection leads for site: ${site_id}`);

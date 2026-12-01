@@ -19,6 +19,7 @@ export interface ProspectionLead {
 export interface DailyProspectionOptions {
   outreach_cursor?: { createdAt: string; id: string };
   outreach_activity?: import('../../utils/outreachActivity').OutreachActivityKey;
+  outreach_channels?: string[]; // Effective channels from workflow validation
   site_id: string;
   userId?: string;
   hoursThreshold?: number; // Default 48 hours
@@ -57,7 +58,8 @@ export interface GetProspectionLeadsResult {
   hasMorePages?: boolean; // Indicates if there are more pages available
   currentPage?: number; // Current page number (0-based)
   pageSize?: number; // Page size used for this query
-  totalCandidatesFound?: number; // Total candidates before filtering
+  totalCandidatesFound?: number; // Total candidates before filtering, when counted
+  candidatesScanned?: number; // Candidates examined on this page, not a database total
   error?: string;
   criteria?: {
     site_id: string;

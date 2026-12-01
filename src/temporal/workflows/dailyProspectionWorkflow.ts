@@ -1,5 +1,11 @@
 import { patched, proxyActivities, workflowInfo, upsertSearchAttributes } from '@temporalio/workflow';
 import type { Activities } from '../activities';
+import type {
+  DailyProspectionOptions as ProspectionActivityOptions,
+  GetProspectionLeadsResult,
+  ValidateCommunicationChannelsParams,
+  ValidateCommunicationChannelsResult,
+} from '../activities/daily-prospection/types';
 import type { OutreachActivityKey } from '../utils/outreachActivity';
 
 // Import specific daily prospection activities
@@ -10,8 +16,8 @@ const {
   sendLeadsToSalesAgentActivity,
   assignPriorityLeadsActivity,
 } = proxyActivities<{
-  validateCommunicationChannelsActivity: (options: any) => Promise<any>;
-  getProspectionLeadsActivity: (options: any) => Promise<any>;
+  validateCommunicationChannelsActivity: (options: ValidateCommunicationChannelsParams) => Promise<ValidateCommunicationChannelsResult>;
+  getProspectionLeadsActivity: (options: ProspectionActivityOptions) => Promise<GetProspectionLeadsResult>;
   updateLeadProspectionStatusActivity: (options: any) => Promise<any>;
   sendLeadsToSalesAgentActivity: (options: any) => Promise<any>;
   assignPriorityLeadsActivity: (options: any) => Promise<any>;
@@ -46,7 +52,7 @@ export interface DailyProspectionOptions {
   hoursThreshold?: number;           // Default 48 hours
   maxLeads?: number;                 // Limit number of leads to process
   updateStatus?: boolean;            // Default false - whether to update lead status
-  maxPages?: number;                 // Maximum pages to search (default 10 to prevent infinite loops)
+  maxPages?: number;                 // Optional per-run cap; configured cold outreach has no default cap
   minLeadsRequired?: number;         // Minimum leads required to stop pagination (default 30)
   researchEnabled?: boolean;
   additionalData?: any;
@@ -108,7 +114,8 @@ export interface DailyProspectionResult {
   // New fields for pagination
   paginationInfo?: {
     totalPagesSearched: number;
-    maxPagesConfigured: number;
+    candidatesScanned?: number; // Across all pages, including queue refills
+    maxPagesConfigured: number | null;
     minLeadsRequired: number;
     stoppedReason: 'found_leads' | 'max_pages_reached' | 'no_more_pages';
     paginationLog: string[];
@@ -266,7 +273,7 @@ function filterLeadsByAvailableChannels(
  * Continues searching through pages until at least minLeadsRequired leads are found
  * 
  * @param options - Base prospection options
- * @param maxPages - Maximum pages to search 
+ * @param maxPages - Maximum pages to search, or null to scan until the target or exhaustion
  * @param minLeadsRequired - Minimum leads required to stop pagination
  * @param channelsValidation - Validation results for communication channels
  * @param site - Site information
@@ -274,16 +281,19 @@ function filterLeadsByAvailableChannels(
  */
 async function searchLeadsWithPagination(
   options: DailyProspectionOptions,
-  maxPages: number,
+  maxPages: number | null,
   minLeadsRequired: number,
-  channelsValidation: any,
+  channelsValidation: ValidateCommunicationChannelsResult,
   site: any,
   outreachActivity?: OutreachActivityKey,
+  outreachChannels?: string[],
   resume?: { page: number; cursor: { createdAt: string; id: string } }
 ): Promise<{
   allLeads: any[];
   totalPagesSearched: number;
-  totalCandidatesFound: number;
+  totalCandidatesFound?: number;
+  candidatesScanned?: number;
+  leadsFilteredOut: number;
   stopped: 'found_leads' | 'max_pages_reached' | 'no_more_pages';
   paginationLog: string[];
   nextPage?: { page: number; cursor: { createdAt: string; id: string } };
@@ -292,16 +302,19 @@ async function searchLeadsWithPagination(
   const allLeads: any[] = [];
   const paginationLog: string[] = [];
   let currentPage = resume?.page ?? 0;
-  let totalCandidatesFound = 0;
+  const usesEffectiveChannels = outreachChannels !== undefined;
+  let totalCandidatesFound = usesEffectiveChannels ? undefined : 0;
+  let candidatesScanned = usesEffectiveChannels ? 0 : undefined;
+  let leadsFilteredOut = 0;
   let hasMorePages = true;
   let outreachCursor = resume?.cursor;
   
   console.log(`🔄 Starting paginated lead search:`);
-  console.log(`   - Max pages to search: ${maxPages}`);
+  console.log(`   - Max pages to search: ${maxPages ?? 'no cap'}`);
   console.log(`   - Min leads required: ${minLeadsRequired}`);
   console.log(`   - Page size: 30 leads per page`);
   
-  while (currentPage < maxPages && hasMorePages && allLeads.length < minLeadsRequired) {
+  while ((maxPages === null || currentPage < maxPages) && hasMorePages && allLeads.length < minLeadsRequired) {
     console.log(`📄 Searching page ${currentPage}...`);
     paginationLog.push(`Page ${currentPage}: Searching...`);
     
@@ -314,6 +327,7 @@ async function searchLeadsWithPagination(
         pageSize: 30,
         ...(outreachActivity ? { outreach_activity: outreachActivity } : {}),
         ...(outreachCursor ? { outreach_cursor: outreachCursor } : {}),
+        ...(outreachChannels !== undefined ? { outreach_channels: outreachChannels } : {}),
         additionalData: {
           siteName: site.name,
           siteUrl: site.url,
@@ -329,14 +343,25 @@ async function searchLeadsWithPagination(
       }
       
       const rawLeads = prospectionLeadsResult.leads || [];
-      if (outreachActivity) outreachCursor = prospectionLeadsResult.nextCursor;
       hasMorePages = prospectionLeadsResult.hasMorePages || false;
-      totalCandidatesFound = prospectionLeadsResult.totalCandidatesFound || 0;
+      if (outreachActivity) {
+        const nextCursor = prospectionLeadsResult.nextCursor;
+        if (maxPages === null && hasMorePages && (!nextCursor?.createdAt || !nextCursor.id ||
+            (outreachCursor && nextCursor.createdAt === outreachCursor.createdAt && nextCursor.id === outreachCursor.id))) {
+          throw new Error(`Outreach pagination cursor did not advance on page ${currentPage}`);
+        }
+        outreachCursor = nextCursor;
+      }
+      totalCandidatesFound = usesEffectiveChannels ? prospectionLeadsResult.totalCandidatesFound
+        : prospectionLeadsResult.totalCandidatesFound || 0;
+      const pageScanned = prospectionLeadsResult.candidatesScanned;
+      candidatesScanned = candidatesScanned !== undefined && pageScanned !== undefined
+        ? candidatesScanned + pageScanned : undefined;
       
       console.log(`📋 Page ${currentPage} results:`);
       console.log(`   - Raw leads found: ${rawLeads.length}`);
       console.log(`   - Has more pages: ${hasMorePages}`);
-      console.log(`   - Total candidates in DB: ${totalCandidatesFound}`);
+      if (totalCandidatesFound !== undefined) console.log(`   - Total candidates in DB: ${totalCandidatesFound}`);
       
       // Apply channel filtering
       const { filteredLeads, warnings } = filterLeadsByAvailableChannels(
@@ -350,8 +375,10 @@ async function searchLeadsWithPagination(
       
       // Add filtered leads to our collection
       allLeads.push(...filteredLeads);
+      leadsFilteredOut += rawLeads.length - filteredLeads.length;
       
-      const pageLog = `Page ${currentPage}: Found ${rawLeads.length} raw, ${filteredLeads.length} after filtering. Total so far: ${allLeads.length}`;
+      const scannedLog = usesEffectiveChannels && pageScanned !== undefined ? `Scanned ${pageScanned} candidates. ` : '';
+      const pageLog = `Page ${currentPage}: ${scannedLog}Found ${rawLeads.length} raw, ${filteredLeads.length} after filtering. ${usesEffectiveChannels ? 'Eligible in this search' : 'Total so far'}: ${allLeads.length}`;
       paginationLog.push(pageLog);
       console.log(`📄 ${pageLog}`);
       
@@ -373,7 +400,9 @@ async function searchLeadsWithPagination(
           allLeads,
           totalPagesSearched: currentPage,
           totalCandidatesFound,
-          stopped: 'found_leads',
+          candidatesScanned,
+          leadsFilteredOut,
+          stopped: maxPages === null && !hasMorePages ? 'no_more_pages' : 'found_leads',
           paginationLog,
           ...(hasMorePages && outreachCursor ? { nextPage: { page: currentPage, cursor: outreachCursor } } : {}),
         };
@@ -388,6 +417,8 @@ async function searchLeadsWithPagination(
           allLeads,
           totalPagesSearched: currentPage,
           totalCandidatesFound,
+          candidatesScanned,
+          leadsFilteredOut,
           stopped: 'no_more_pages',
           paginationLog
         };
@@ -411,6 +442,8 @@ async function searchLeadsWithPagination(
     allLeads,
     totalPagesSearched: currentPage,
     totalCandidatesFound,
+    candidatesScanned,
+    leadsFilteredOut,
     stopped: 'max_pages_reached',
     paginationLog
   };
@@ -548,8 +581,11 @@ export async function dailyProspectionWorkflow(
     ? Math.min(configuredRunLimit || outreachConfiguration.dailyMessageLimit, outreachConfiguration.dailyMessageLimit) : maxLeads;
   const searchTarget = fillOutreachQueue ? effectiveMaxLeads
     : outreachConfiguration ? Math.min(minLeadsRequired, outreachConfiguration.dailyMessageLimit) : minLeadsRequired;
-  const searchPageLimit = fillOutreachQueue && options.maxPages === undefined
-    ? Math.max(maxPages, Math.ceil(searchTarget / 30)) : maxPages;
+  // Existing Temporal histories keep the same activity sequence on replay.
+  const usesDefaultPageLimit = fillOutreachQueue && options.maxPages === undefined;
+  const scanUntilExhausted = usesDefaultPageLimit && patched('cold-outreach-scan-until-exhausted-v1');
+  const searchPageLimit = scanUntilExhausted ? null
+    : usesDefaultPageLimit ? Math.max(maxPages, Math.ceil(searchTarget / 30)) : maxPages;
   const queueProgress = (started: number, reason?: NonNullable<DailyProspectionResult['outreachQueue']>['reason']) => ({
     target: effectiveMaxLeads,
     started,
@@ -581,7 +617,7 @@ export async function dailyProspectionWorkflow(
   let leadsProcessed = 0;
   const tasksCreated = 0;
   let statusUpdated = 0;
-  let prospectionCriteria: any = null;
+  let prospectionCriteria: (NonNullable<DailyProspectionResult['prospectionCriteria']> & { site_id: string }) | undefined;
   let siteName = '';
   let siteUrl = '';
   let salesAgentResponse: any = null;
@@ -672,6 +708,10 @@ export async function dailyProspectionWorkflow(
       
       return result;
     }
+
+    // Replay histories without this patch keep omitting the selector's opt-in argument.
+    const outreachChannels: string[] | undefined = outreachActivity && patched('cold-outreach-effective-channels-v1')
+      ? channelsValidation.availableChannels : undefined;
     
     console.log(`✅ Communication channels validated successfully:`);
     console.log(`   - Email channel: ${channelsValidation.hasEmailChannel ? 'Available' : 'Not configured'}`);
@@ -716,7 +756,7 @@ export async function dailyProspectionWorkflow(
 
     console.log(`🔍 Step 2: Getting prospection leads with pagination...`);
     console.log(`📋 Pagination configuration:`);
-    console.log(`   - Max pages to search: ${maxPages}`);
+    console.log(`   - Max pages to search: ${searchPageLimit ?? 'no cap'}`);
     console.log(`   - Min leads required: ${minLeadsRequired}`);
     
     let paginationResults;
@@ -728,7 +768,8 @@ export async function dailyProspectionWorkflow(
         searchTarget,
         channelsValidation,
         site,
-        outreachActivity
+        outreachActivity,
+        outreachChannels
       );
       
       // Extract results from pagination
@@ -738,7 +779,12 @@ export async function dailyProspectionWorkflow(
       
       console.log(`🎉 Pagination search completed:`);
       console.log(`   - Total pages searched: ${paginationResults.totalPagesSearched}`);
-      console.log(`   - Total candidates in DB: ${paginationResults.totalCandidatesFound}`);
+      if (paginationResults.totalCandidatesFound !== undefined) {
+        console.log(`   - Total candidates in DB: ${paginationResults.totalCandidatesFound}`);
+      }
+      if (paginationResults.candidatesScanned !== undefined) {
+        console.log(`   - Candidates scanned: ${paginationResults.candidatesScanned}`);
+      }
       console.log(`   - Final leads after filtering: ${leadsFiltered}`);
       console.log(`   - Stopped reason: ${paginationResults.stopped}`);
       
@@ -749,8 +795,9 @@ export async function dailyProspectionWorkflow(
       });
       
       // Add pagination info to errors for tracking (these are informational, not actual errors)
-      errors.push(`Pagination: Searched ${paginationResults.totalPagesSearched} page(s), found ${leadsFiltered} valid leads`);
-      errors.push(`Pagination stopped: ${paginationResults.stopped}`);
+      const paginationLabel = outreachChannels !== undefined ? 'Initial pagination' : 'Pagination';
+      errors.push(`${paginationLabel}: Searched ${paginationResults.totalPagesSearched} page(s), found ${leadsFiltered} valid leads`);
+      errors.push(`${paginationLabel} stopped: ${paginationResults.stopped}`);
       
       // Set mock criteria for compatibility
       prospectionCriteria = {
@@ -759,7 +806,8 @@ export async function dailyProspectionWorkflow(
         hoursThreshold,
         createdBefore: new Date(Date.now() - hoursThreshold * 60 * 60 * 1000).toISOString(),
         pagesSearched: paginationResults.totalPagesSearched,
-        totalCandidatesInDB: paginationResults.totalCandidatesFound
+        ...(paginationResults.totalCandidatesFound !== undefined
+          ? { totalCandidatesInDB: paginationResults.totalCandidatesFound } : {})
       };
       
       // Since we already applied filtering in the pagination function, 
@@ -771,7 +819,8 @@ export async function dailyProspectionWorkflow(
         leadsWithPhone: 0,
         leadsWithBoth: 0,
         leadsWithNeither: 0,
-        leadsFilteredOut: paginationResults.totalCandidatesFound - leadsFiltered
+        leadsFilteredOut: outreachChannels !== undefined ? paginationResults.leadsFilteredOut
+          : (paginationResults.totalCandidatesFound ?? 0) - leadsFiltered
       };
       
     } catch (paginationError) {
@@ -909,6 +958,7 @@ export async function dailyProspectionWorkflow(
         channelFilteringInfo: filteringInfo,
         paginationInfo: paginationResults ? {
           totalPagesSearched: paginationResults.totalPagesSearched,
+          ...(paginationResults.candidatesScanned !== undefined ? { candidatesScanned: paginationResults.candidatesScanned } : {}),
           maxPagesConfigured: searchPageLimit,
           minLeadsRequired: fillOutreachQueue ? searchTarget : minLeadsRequired,
           stoppedReason: paginationResults.stopped,
@@ -1047,6 +1097,7 @@ export async function dailyProspectionWorkflow(
       channelFilteringInfo: filteringInfo,
       paginationInfo: paginationResults ? {
         totalPagesSearched: paginationResults.totalPagesSearched,
+        ...(paginationResults.candidatesScanned !== undefined ? { candidatesScanned: paginationResults.candidatesScanned } : {}),
         maxPagesConfigured: searchPageLimit,
         minLeadsRequired: fillOutreachQueue ? searchTarget : minLeadsRequired,
         stoppedReason: paginationResults.stopped,
@@ -1092,7 +1143,7 @@ export async function dailyProspectionWorkflow(
         console.log(`📊 Summary: Daily prospection for site ${siteName} completed in ${executionTime}`);
         console.log(`   - Site: ${siteName} (${siteUrl})`);
         console.log(`   - Leads found: ${leadsFound}`);
-        console.log(`   - Leads after channel filtering: ${leadsFiltered} (${leadsFound - leadsFiltered} filtered out)`);
+        console.log(`   - Leads after channel filtering: ${leadsFiltered} (${outreachChannels !== undefined ? filteringInfo.leadsFilteredOut : leadsFound - leadsFiltered} filtered out)`);
         console.log(`   - Leads processed: ${leadsProcessed}`);
         console.log(`   - Queue throttled: ${pendingCount} pending messages (>= 100)`);
         console.log(`   - Follow-up workflows skipped due to queue throttling`);
@@ -1144,19 +1195,31 @@ export async function dailyProspectionWorkflow(
         if (fillOutreachQueue && followUpWorkflowsStarted >= effectiveMaxLeads) break;
         if (index === unassignedLeads.length) {
           if (!fillOutreachQueue || !nextPage) break;
-          if (nextPage.page >= searchPageLimit) {
+          if (searchPageLimit !== null && nextPage.page >= searchPageLimit) {
             stoppedReason = 'max_pages_reached';
             if (result.paginationInfo) result.paginationInfo.stoppedReason = stoppedReason;
             break;
           }
           const extra = await searchLeadsWithPagination(options, searchPageLimit,
-            effectiveMaxLeads - followUpWorkflowsStarted, channelsValidation, site, outreachActivity, nextPage);
+            effectiveMaxLeads - followUpWorkflowsStarted, channelsValidation, site, outreachActivity, outreachChannels, nextPage);
           nextPage = extra.nextPage;
           stoppedReason = extra.stopped;
           if (result.paginationInfo) {
             result.paginationInfo.totalPagesSearched = extra.totalPagesSearched;
             result.paginationInfo.stoppedReason = extra.stopped;
             result.paginationInfo.paginationLog.push(...extra.paginationLog);
+            if (outreachChannels !== undefined) {
+              if (result.paginationInfo.candidatesScanned !== undefined && extra.candidatesScanned !== undefined) {
+                result.paginationInfo.candidatesScanned += extra.candidatesScanned;
+              } else {
+                delete result.paginationInfo.candidatesScanned; // A partial count is not a run total.
+              }
+            }
+          }
+          if (outreachChannels !== undefined && prospectionCriteria) {
+            prospectionCriteria.pagesSearched = extra.totalPagesSearched;
+            if (extra.totalCandidatesFound === undefined) delete prospectionCriteria.totalCandidatesInDB;
+            filteringInfo.leadsFilteredOut += extra.leadsFilteredOut;
           }
           for (const candidate of extra.allLeads) {
             if (seenLeadIds.has(candidate.id)) continue;
@@ -1250,7 +1313,12 @@ export async function dailyProspectionWorkflow(
     console.log(`📊 Summary: Daily prospection for site ${siteName} completed in ${executionTime}`);
     console.log(`   - Site: ${siteName} (${siteUrl})`);
     console.log(`   - Leads found: ${leadsFound}`);
-    console.log(`   - Leads after channel filtering: ${leadsFiltered} (${leadsFound - leadsFiltered} filtered out)`);
+    if (outreachChannels !== undefined) {
+      console.log(`   - Leads after initial channel filtering: ${leadsFiltered}`);
+      console.log(`   - Leads filtered out by channel checks across all pages: ${filteringInfo.leadsFilteredOut}`);
+    } else {
+      console.log(`   - Leads after channel filtering: ${leadsFiltered} (${leadsFound - leadsFiltered} filtered out)`);
+    }
     console.log(`   - Leads processed: ${leadsProcessed}`);
     console.log(`   - Tasks created: ${tasksCreated}`);
     console.log(`   - Status updated: ${statusUpdated}`);
@@ -1258,7 +1326,11 @@ export async function dailyProspectionWorkflow(
     console.log(`   - Notifications sent: ${notificationResults.filter(r => r.success).length}/${notificationResults.length}`);
     console.log(`   - Follow-up workflows started: ${followUpWorkflowsStarted}/${unassignedLeads.length}`);
     console.log(`   - Unassigned leads (auto follow-up): ${unassignedLeads.length}`);
-    if (paginationResults) {
+    if (outreachChannels !== undefined && result.paginationInfo) {
+      const { totalPagesSearched, stoppedReason, candidatesScanned } = result.paginationInfo;
+      console.log(`   - Pagination: Searched ${totalPagesSearched} page(s), stopped: ${stoppedReason}`);
+      if (candidatesScanned !== undefined) console.log(`   - Candidates scanned: ${candidatesScanned}`);
+    } else if (paginationResults) {
       console.log(`   - Pagination: Searched ${paginationResults.totalPagesSearched} page(s), stopped: ${paginationResults.stopped}`);
       console.log(`   - Total candidates in DB: ${paginationResults.totalCandidatesFound}`);
     }
