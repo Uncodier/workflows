@@ -1,4 +1,8 @@
 const mockActivities = {
+  dailyProspectionConfigActivity: jest.fn(), dailyProspectionChannelsActivity: jest.fn(), dailyProspectionContextActivity: jest.fn(),
+  dailyProspectionPageActivity: jest.fn(), dailyProspectionRankActivity: jest.fn(), dailyProspectionAssignActivity: jest.fn(),
+  dailyProspectionCronCheckActivity: jest.fn(), dailyProspectionGateActivity: jest.fn(), dailyProspectionPendingActivity: jest.fn(),
+  dailyProspectionStartFollowUpActivity: jest.fn(),
   validateAndCleanStuckCronStatusActivity: jest.fn(), validateWorkflowConfigActivity: jest.fn(),
   getOutreachConfigurationActivity: jest.fn(), logWorkflowExecutionActivity: jest.fn(),
   saveCronStatusActivity: jest.fn(), validateCommunicationChannelsActivity: jest.fn(),
@@ -29,7 +33,8 @@ describe('cold outreach queue target', () => {
     jest.resetAllMocks();
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
-    mockPatched.mockReturnValue(true);
+    // This suite describes the command/DTO contract recorded before bounded I/O.
+    mockPatched.mockImplementation(id => id !== 'daily-prospection-bounded-io-v1');
     mockActivities.validateAndCleanStuckCronStatusActivity.mockResolvedValue({ canProceed: true });
     mockActivities.validateWorkflowConfigActivity.mockResolvedValue({ shouldExecute: true });
     mockActivities.getOutreachConfigurationActivity.mockResolvedValue({ shouldExecute: true, dailyMessageLimit: 100 });
@@ -44,6 +49,42 @@ describe('cold outreach queue target', () => {
 
   afterEach(() => jest.restoreAllMocks());
 
+  it.each([false, true])('bounds ranking commands, logs and results while preserving counters (throttled=%s)', async throttled => {
+    mockPatched.mockReturnValue(true);
+    mockActivities.dailyProspectionCronCheckActivity.mockResolvedValue({ canProceed: true });
+    mockActivities.dailyProspectionGateActivity.mockResolvedValue({ shouldExecute: true });
+    mockActivities.dailyProspectionConfigActivity.mockResolvedValue({ shouldExecute: true, dailyMessageLimit: 120 });
+    mockActivities.dailyProspectionChannelsActivity.mockResolvedValue({ success: true, hasAnyChannel: true, availableChannels: ['email'] });
+    mockActivities.dailyProspectionContextActivity.mockResolvedValue({ site: { name: 'Example', user_id: 'owner' }, assignLeadsEnabled: true });
+    mockActivities.dailyProspectionPageActivity.mockImplementation(async ({ page: n }) => ({
+      ...page(n * 30 + 1, 30, true), ...(n < 20 ? { leads: [] } : {}), candidatesScanned: 30,
+    }));
+    mockActivities.dailyProspectionRankActivity.mockImplementation(async ({ leadIds }) => ({ success: true,
+      selectedLeads: [...leadIds].reverse(), response: { important_accounts: [{ lead_id: leadIds[0] }] },
+    }));
+    mockActivities.dailyProspectionAssignActivity.mockImplementation(async ({ salesAgentResponse }) => ({ success: true,
+      assignedLeads: salesAgentResponse.important_accounts, notificationResults: [],
+    }));
+    mockActivities.dailyProspectionPendingActivity.mockResolvedValue({ success: true, count: throttled ? 100 : 0 });
+    mockActivities.dailyProspectionStartFollowUpActivity.mockResolvedValue({ success: true });
+    const result = await dailyProspectionWorkflow({ site_id: 'site', additionalData: { blob: 'x'.repeat(2_100_000) } });
+    const ranks = mockActivities.dailyProspectionRankActivity.mock.calls.map(([r]) => r);
+    expect(ranks).toHaveLength(4);
+    expect(ranks.every(r => r.leadIds.length === 30 && r.leadIds.every((v: unknown) => typeof v === 'string') && !r.leads)).toBe(true);
+    expect(mockActivities.sendLeadsToSalesAgentActivity).not.toHaveBeenCalled();
+    expect(result.outreachQueue?.started).toBe(throttled ? 0 : 120);
+    const started = mockActivities.dailyProspectionStartFollowUpActivity.mock.calls.map(([r]) => r.lead_id);
+    expect(started).not.toContain(ranks[0].leadIds[0]);
+    if (!throttled) expect(started[0]).toBe(ranks[0].leadIds[29]);
+    expect(result.detailCounts).toMatchObject({ assignedLeads: 4, selectedLeads: 120, followUpResults: started.length });
+    expect(result.paginationInfo?.paginationLog.length).toBeLessThanOrEqual(12);
+    expect(result.selectedLeads?.length).toBeLessThanOrEqual(12);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(32_768);
+    const logs = mockActivities.logWorkflowExecutionActivity.mock.calls.map(([r]) => r);
+    expect(logs[logs.length - 1].output).toEqual(result);
+    expect(logs.every(log => Buffer.byteLength(JSON.stringify(log)) < 32_768 && !log.input.additionalData)).toBe(true);
+  });
+
   it('searches past 30 and fills the configured queue without counting duplicate or out-of-scope suggestions', async () => {
     const result = await dailyProspectionWorkflow({ site_id: 'site', minLeadsRequired: 30 });
     expect(result.outreachQueue).toEqual({ target: 100, started: 100, shortfall: 0 });
@@ -52,6 +93,9 @@ describe('cold outreach queue target', () => {
     expect(started[0]).toBe('lead-28');
     expect(new Set(started).size).toBe(100);
     expect(started).not.toContain('other-site');
+    expect(mockActivities.dailyProspectionPageActivity).not.toHaveBeenCalled();
+    expect(mockActivities.sendLeadsToSalesAgentActivity.mock.calls[0][0].leads).toHaveLength(120);
+    expect(result.detailCounts).toBeUndefined();
   });
 
   it('continues from the last cursor when human assignment and start failures consume the first pool', async () => {
@@ -110,7 +154,7 @@ describe('cold outreach queue target', () => {
 
   it.each(['cold-outreach-effective-channels-v1', 'outreach-activity-configuration-v1'])(
     'preserves legacy selection and counted reporting without %s', async (missingPatch) => {
-      mockPatched.mockImplementation(id => id !== missingPatch);
+      mockPatched.mockImplementation(id => id !== missingPatch && id !== 'daily-prospection-bounded-io-v1');
       mockActivities.validateCommunicationChannelsActivity.mockResolvedValue({
         success: true, hasAnyChannel: true, hasEmailChannel: true, availableChannels: ['email'],
       });
@@ -163,7 +207,7 @@ describe('cold outreach queue target', () => {
   });
 
   it('retains the historical default cap when replaying before the scan patch', async () => {
-    mockPatched.mockImplementation(id => id !== 'cold-outreach-scan-until-exhausted-v1');
+    mockPatched.mockImplementation(id => !['daily-prospection-bounded-io-v1', 'cold-outreach-scan-until-exhausted-v1'].includes(id));
     mockActivities.getProspectionLeadsActivity.mockImplementation(async ({ page: index }) => ({ ...page(index + 1, 1, true), leads: [] }));
     const result = await dailyProspectionWorkflow({ site_id: 'site' });
     expect(result.outreachQueue).toMatchObject({ reason: 'max_pages_reached' });
@@ -184,7 +228,7 @@ describe('cold outreach queue target', () => {
   });
 
   it('keeps the old activity sequence for histories without the patch', async () => {
-    mockPatched.mockImplementation(id => id !== 'cold-outreach-fill-configured-batch-v1');
+    mockPatched.mockImplementation(id => !['daily-prospection-bounded-io-v1', 'cold-outreach-fill-configured-batch-v1'].includes(id));
     const result = await dailyProspectionWorkflow({ site_id: 'site' });
     expect(result.outreachQueue).toBeUndefined();
     expect(mockActivities.getProspectionLeadsActivity).toHaveBeenCalledTimes(1);

@@ -10,7 +10,7 @@ import { resolveOutreachActivity } from '../../utils/outreachActivity';
 export async function sendLeadsToSalesAgentActivity(
   options: {
     site_id: string;
-    leads: ProspectionLead[];
+    leads: Pick<ProspectionLead, 'id'>[];
     userId?: string;
     additionalData?: any;
   }
@@ -86,7 +86,6 @@ export async function sendLeadsToSalesAgentActivity(
     }
 
     console.log(`✅ Successfully sent leads to sales agent`);
-    console.log(`📊 Sales agent response:`, JSON.stringify(response.data, null, 2));
 
     // Extract selected leads and priority information from response
     const selectedLeads = response.data?.selectedLeads || response.data?.leads || response.data?.results || [];

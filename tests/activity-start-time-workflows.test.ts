@@ -51,6 +51,9 @@ describe('scheduled activity start-time runtime guards', () => {
     // These activity responses emulate fresh persisted reads, not the timer's arguments.
     mockActivities.getDailyStandUpConfigurationActivity.mockImplementation(async () => resolveDailyStandUpConfiguration(persisted));
     mockActivities.getOutreachConfigurationActivity.mockImplementation(async ({ activity_key }) => resolveOutreachConfiguration(persisted, activity_key));
+    mockActivities.dailyProspectionConfigActivity = jest.fn(async () => resolveOutreachConfiguration(persisted, cold));
+    mockActivities.dailyProspectionGateActivity = jest.fn(async () => ({ shouldExecute: true }));
+    mockActivities.dailyProspectionCronCheckActivity = jest.fn(async () => ({ canProceed: true }));
     mockActivities.validateWorkflowConfigActivity.mockResolvedValue({ shouldExecute: true });
     mockActivities.validateAndCleanStuckCronStatusActivity.mockResolvedValue({ canProceed: true });
     mockActivities.cmoWrapUpActivity.mockResolvedValue({ success: true, message: 'Sales report', report_sections: ['sales'] });

@@ -10,9 +10,8 @@ jest.mock('../src/lib/supabase/client', () => ({
   supabaseServiceRole: {
     from: (table: string) => {
       if (table === 'messages') {
-        return { select: () => ({
-          eq: () => ({ or: () => ({ order: () => ({ limit: mockMessagesLimit }) }) }),
-        }) };
+        const query = { eq: () => query, or: () => query, order: () => query, limit: mockMessagesLimit };
+        return { select: () => query };
       }
       if (table === 'conversations') return { select: () => ({ in: mockConversationsIn }) };
       if (table === 'leads') return { select: () => ({ in: mockLeadsIn }) };

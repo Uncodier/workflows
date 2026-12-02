@@ -44,7 +44,8 @@ export function summarizeOutreachHistory(messages: OutreachMessage[]) {
   }
   return {
     hasInbound: lastInboundAt > 0, lastInboundAt, lastSentAt, unanswered: sent.size,
-    uncertain: messages.some(message => message.custom_data?.outreach_delivery?.state === 'dispatching'),
+    uncertain: messages.some(message => message.custom_data?.outreach_delivery?.state === 'dispatching'
+      || message.custom_data?.status === 'unverified'),
     hasPending: messages.some(message => message.role === 'assistant'
       && ['pending', 'accepted', 'sending'].includes(message.custom_data?.status)
       && confirmedMessageTime(message) === undefined),

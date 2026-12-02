@@ -5,6 +5,15 @@ Cold Outreach configurado ya no tiene un tope por defecto: recorre lotes de hast
 30 registros hasta llenar la cola o agotar los candidatos. Si se indica `maxPages`
 explícitamente, se respeta. Véase [configuración de outreach](./OUTREACH_CONFIGURATION.md).
 
+En ejecuciones con el parche `daily-prospection-bounded-io-v1`, cada página
+devuelve hasta 30 candidatos con campos acotados. El ranking recibe lotes de
+hasta 30 IDs y prioriza **dentro de cada lote**, sin cambiar el objetivo de la
+cola. El resultado y su registro de finalización exponen hasta 12 ejemplos por
+lista de detalle y hasta 12 líneas de paginación. Para totales, usar
+`detailCounts`, `paginationInfo` y `outreachQueue`, no la longitud de las
+muestras. No se devuelven filas completas ni la respuesta original del agente.
+Este cambio limita el tamaño de cada payload, no el número de eventos Temporal.
+
 # Implementación de Paginación en Daily Prospection Workflow
 
 ## Resumen

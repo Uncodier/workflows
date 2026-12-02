@@ -3,6 +3,7 @@ import type { AutomationSkipMetadata } from '../utils/automationSnooze';
 import { apiService } from '../services/apiService';
 import { resolveOutreachActivity } from '../utils/outreachActivity';
 import { workflowOwnerFilter } from '../utils/dispatchOwner';
+import { createHash } from 'node:crypto';
 
 export interface OutreachDeliveryResult extends AutomationSkipMetadata {
   success: boolean;
@@ -12,15 +13,59 @@ export interface OutreachDeliveryResult extends AutomationSkipMetadata {
   messageId?: string;
   alreadySent?: boolean;
   recipient?: string;
+  attemptId?: string;
+  receiptFingerprint?: string;
+  verification?: { state: string; reason?: string };
+}
+
+// Same ordered receipt fields as the API. Legacy receipts without an attempt
+// ID can only be closed if the exact evidence inspected there is still present.
+function receiptFingerprint(data: Record<string, any>): string | undefined {
+  if ('outreach_delivery' in data) return;
+  const fields = [data.sent_at, data.provider_message_id, data.provider_call_id, data.external_message_id,
+    data.delivery?.details?.message_id, data.delivery?.details?.api_messageId, data.agentmail_message_id];
+  if (!fields.some(v => typeof v === 'string' && v.trim()) && data.delivery?.success !== true) return;
+  return createHash('sha256').update(JSON.stringify([...fields, data.delivery?.success === true])).digest('hex');
+}
+
+/** Close only the claim inspected by the verifier. Never send or clear the original marker. */
+export async function markOutreachUnverifiedActivity(request: {
+  site_id: string; conversation_id: string; message_id: string;
+  attemptId?: string; receiptFingerprint?: string; verificationReason?: string;
+}): Promise<boolean> {
+  const { supabaseServiceRole: db } = await import('../../lib/supabase/client');
+  const { data: message, error } = await db.from('messages').select('custom_data,conversations!inner(site_id)')
+    .eq('id', request.message_id).eq('conversation_id', request.conversation_id).eq('conversations.site_id', request.site_id)
+    .eq('role', 'assistant').or(workflowOwnerFilter).maybeSingle();
+  if (error) throw new Error(`Could not read uncertain delivery: ${error.message}`);
+  const original = message?.custom_data;
+  if (!original || !['sending', 'unverified'].includes(original.status)) return false;
+  const sameEvidence = request.attemptId
+    ? original.outreach_delivery?.state === 'dispatching' && original.outreach_delivery.attempt_id === request.attemptId
+    : !!request.receiptFingerprint && receiptFingerprint(original) === request.receiptFingerprint;
+  if (!sameEvidence) return false;
+  if (original.status === 'unverified') return true; // Lost successful activity response.
+  const at = new Date().toISOString();
+  const next = { ...original, status: 'unverified', outreach_unverified_at: at,
+    outreach_verification_reason: request.verificationReason || 'delivery_unverified' };
+  delete next.outreach_deferred_until;
+  const result = await db.from('messages').update({ custom_data: next, updated_at: at })
+    .eq('id', request.message_id).eq('conversation_id', request.conversation_id).eq('role', 'assistant')
+    .eq('custom_data', JSON.stringify(original)).select('id');
+  if (result.error) throw new Error(`Could not record uncertain delivery: ${result.error.message}`);
+  return result.data?.length === 1;
 }
 
 /** The API owns account selection, the shared daily budget, and send idempotency. */
 export async function sendOutreachMessageActivity(request: {
   site_id: string;
   message_id: string;
+  verify_only?: true;
 }): Promise<OutreachDeliveryResult> {
-  const guard = await checkConversationAutomationActivity(request);
-  if (guard.skipped) return { ...guard };
+  if (!request.verify_only) {
+    const guard = await checkConversationAutomationActivity(request);
+    if (guard.skipped) return { ...guard };
+  }
 
   try {
     const response = await apiService.post<OutreachDeliveryResult>(
@@ -69,6 +114,7 @@ export async function deferOutreachMessageActivity(request: {
     },
     updated_at: new Date(now).toISOString(),
   }).eq('id', request.message_id).eq('conversation_id', request.conversation_id)
-    .eq('custom_data->>status', 'sending').or(workflowOwnerFilter);
+    .eq('custom_data->>status', 'sending').or(workflowOwnerFilter)
+    .eq('custom_data', JSON.stringify(message.custom_data));
   if (updateError) throw new Error(`Could not defer outreach message: ${updateError.message}`);
 }

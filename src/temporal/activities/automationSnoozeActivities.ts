@@ -42,7 +42,8 @@ export async function checkConversationAutomationActivity(request: AutomationDis
     throw new Error('Cannot suppress a previously attempted channel delivery; reconcile the original receipt');
   }
   if (message?.role === 'assistant' && message.custom_data?.automation_skipped !== true &&
-      !['sent', 'delivered', 'read'].includes(message.custom_data?.status)) {
+      !['sent', 'delivered', 'read', 'unverified'].includes(message.custom_data?.status)
+      && message.custom_data?.outreach_delivery?.state !== 'dispatching') {
     // CAS avoids overwriting concurrent approval/provider metadata. A conflict
     // retries the guard rather than dispatching with an obsolete snapshot.
     let update = db.from('messages').update({ custom_data: {

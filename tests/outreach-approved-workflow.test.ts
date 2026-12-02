@@ -6,6 +6,7 @@ const mockActivities: Record<string, jest.Mock> = {
   updateMessageStatusToSentActivity: jest.fn(), updateMessageTimestampActivity: jest.fn(),
   updateConversationStatusAfterFollowUpActivity: jest.fn(), updateTaskStatusToCompletedActivity: jest.fn(),
   cleanupFailedFollowUpActivity: jest.fn(),
+  markOutreachUnverifiedActivity: jest.fn(),
 };
 jest.mock('@temporalio/workflow', () => ({
   proxyActivities: () => mockActivities, patched: () => true,
@@ -43,6 +44,22 @@ describe('approved outreach dispatch', () => {
     expect(mockActivities.deferOutreachMessageActivity).toHaveBeenCalledWith(expect.objectContaining({ message_id: 'message', reason: 'Daily cap reached' }));
     expect(mockActivities.cleanupFailedFollowUpActivity).not.toHaveBeenCalled();
     expect(mockActivities.updateMessageStatusToSentActivity).not.toHaveBeenCalled();
+  });
+
+  it('records an unverifiable attempt without deferral, send confirmation, cleanup or fallback', async () => {
+    mockActivities.getApprovedMessagesActivity.mockResolvedValue([{ message_id: 'message', conversation_id: 'conversation', site_id: 'site',
+      content: 'Hi', custom_data: { outreach_activity: 'leads_initial_cold_outreach', channel: 'email', outreach_delivery: { state: 'dispatching' } } }]);
+    mockActivities.sendOutreachMessageActivity.mockResolvedValue({ success: false, deferred: false, reason: 'delivery_unverified',
+      attemptId: 'attempt', verification: { state: 'uncertain', reason: 'invalid_identity' } });
+    mockActivities.markOutreachUnverifiedActivity.mockResolvedValue(true);
+    await expect(sendApprovedMessagesWorkflow()).resolves.toMatchObject({ success: 0, failed: 0, deferred: 0, unverified: 1 });
+    expect(mockActivities.markOutreachUnverifiedActivity).toHaveBeenCalledWith(expect.objectContaining({message_id: 'message', attemptId: 'attempt', verificationReason: 'invalid_identity'}));
+    expect(mockActivities.sendOutreachMessageActivity).toHaveBeenCalledWith({ message_id: 'message', site_id: 'site', verify_only: true });
+    expect(mockActivities.checkConversationAutomationActivity).not.toHaveBeenCalled();
+    expect(mockActivities.deferOutreachMessageActivity).not.toHaveBeenCalled();
+    expect(mockActivities.updateMessageStatusToSentActivity).not.toHaveBeenCalled();
+    expect(mockActivities.cleanupFailedFollowUpActivity).not.toHaveBeenCalled();
+    expect(mockActivities.sendEmailFromAgentActivity).not.toHaveBeenCalled();
   });
 
   it('routes historical automatic followups through the same policy instead of bypassing it', async () => {

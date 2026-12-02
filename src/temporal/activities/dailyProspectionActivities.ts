@@ -9,3 +9,4 @@ export * from './daily-prospection/types';
 export * from './daily-prospection/validate';
 export * from './daily-prospection/leads';
 export * from './daily-prospection/sales';
+export * from './daily-prospection/bounded';

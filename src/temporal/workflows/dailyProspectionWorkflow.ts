@@ -7,6 +7,11 @@ import type {
   ValidateCommunicationChannelsResult,
 } from '../activities/daily-prospection/types';
 import type { OutreachActivityKey } from '../utils/outreachActivity';
+import { id, RANK_BATCH, SAMPLE, text } from '../activities/daily-prospection/payload';
+
+const compact = proxyActivities<typeof import('../activities/daily-prospection/bounded')>({
+  startToCloseTimeout: '10 minutes', retry: { maximumAttempts: 3 },
+});
 
 // Import specific daily prospection activities
 const {
@@ -83,6 +88,8 @@ export interface DailyProspectionResult {
   tasksCreated: number;
   statusUpdated: number;
   prospectionResults: ProspectionResult[];
+  /** Detail arrays in bounded runs are samples; these counts are before sampling. */
+  detailCounts?: Record<string, number>;
   salesAgentResponse?: any;
   selectedLeads?: any[];
   leadsPriority?: any;
@@ -123,6 +130,24 @@ export interface DailyProspectionResult {
   errors: string[];
   executionTime: string;
   completedAt: string;
+}
+
+function summarize(result: DailyProspectionResult): DailyProspectionResult {
+  const ref = (lead: any) => ({ id: typeof lead === 'string' ? lead : lead.id || lead.lead_id });
+  const counts: Record<string, number> = {};
+  for (const key of ['prospectionResults', 'selectedLeads', 'assignedLeads', 'notificationResults',
+    'followUpResults', 'unassignedLeads', 'filteredLeads', 'errors'] as const) {
+    if (result[key]) counts[key] = result[key].length;
+  }
+  return { ...result, detailCounts: counts, salesAgentResponse: undefined, leadsPriority: undefined,
+    selectedLeads: result.selectedLeads?.slice(0, SAMPLE).map(ref), assignedLeads: result.assignedLeads?.slice(0, SAMPLE).map(ref),
+    filteredLeads: result.filteredLeads?.slice(0, SAMPLE).map(ref), unassignedLeads: result.unassignedLeads?.slice(0, SAMPLE).map(ref),
+    notificationResults: result.notificationResults?.slice(0, SAMPLE).map(r => ({ lead_id: r.lead_id, success: r.success })),
+    followUpResults: result.followUpResults?.slice(0, SAMPLE).map(r => ({ lead_id: r.lead_id, success: r.success,
+      workflowId: text(r.workflowId), error: r.error && text(r.error) })),
+    prospectionResults: result.prospectionResults.slice(0, SAMPLE).map(r => ({ ...r, lead: ref(r.lead), errors: r.errors.slice(0, 2).map(e => text(e)) })),
+    errors: result.errors.slice(0, SAMPLE).map(e => text(e)),
+  };
 }
 
 /**
@@ -287,7 +312,8 @@ async function searchLeadsWithPagination(
   site: any,
   outreachActivity?: OutreachActivityKey,
   outreachChannels?: string[],
-  resume?: { page: number; cursor: { createdAt: string; id: string } }
+  resume?: { page: number; cursor: { createdAt: string; id: string } },
+  bounded = false
 ): Promise<{
   allLeads: any[];
   totalPagesSearched: number;
@@ -301,6 +327,9 @@ async function searchLeadsWithPagination(
   const { site_id, hoursThreshold } = options;
   const allLeads: any[] = [];
   const paginationLog: string[] = [];
+  const note = (message: string) => {
+    if (!bounded || paginationLog.length < SAMPLE) paginationLog.push(bounded ? text(message) : message);
+  };
   let currentPage = resume?.page ?? 0;
   const usesEffectiveChannels = outreachChannels !== undefined;
   let totalCandidatesFound = usesEffectiveChannels ? undefined : 0;
@@ -316,10 +345,11 @@ async function searchLeadsWithPagination(
   
   while ((maxPages === null || currentPage < maxPages) && hasMorePages && allLeads.length < minLeadsRequired) {
     console.log(`📄 Searching page ${currentPage}...`);
-    paginationLog.push(`Page ${currentPage}: Searching...`);
+    note(`Page ${currentPage}: Searching...`);
     
     try {
-      const prospectionLeadsResult = await getProspectionLeadsActivity({
+      const loadPage = bounded ? compact.dailyProspectionPageActivity : getProspectionLeadsActivity;
+      const prospectionLeadsResult = await loadPage({
         site_id: site_id,
         userId: options.userId || site.user_id,
         hoursThreshold: hoursThreshold,
@@ -338,7 +368,7 @@ async function searchLeadsWithPagination(
       if (!prospectionLeadsResult.success) {
         const errorMsg = `Failed to get prospection leads on page ${currentPage}: ${prospectionLeadsResult.error}`;
         console.error(`❌ ${errorMsg}`);
-        paginationLog.push(`Page ${currentPage}: ERROR - ${prospectionLeadsResult.error}`);
+        note(`Page ${currentPage}: ERROR - ${prospectionLeadsResult.error}`);
         throw new Error(errorMsg);
       }
       
@@ -379,13 +409,13 @@ async function searchLeadsWithPagination(
       
       const scannedLog = usesEffectiveChannels && pageScanned !== undefined ? `Scanned ${pageScanned} candidates. ` : '';
       const pageLog = `Page ${currentPage}: ${scannedLog}Found ${rawLeads.length} raw, ${filteredLeads.length} after filtering. ${usesEffectiveChannels ? 'Eligible in this search' : 'Total so far'}: ${allLeads.length}`;
-      paginationLog.push(pageLog);
+      note(pageLog);
       console.log(`📄 ${pageLog}`);
       
       // Add filtering warnings to log
       warnings.forEach(warning => {
         const warningLog = `Page ${currentPage} warning: ${warning}`;
-        paginationLog.push(warningLog);
+        note(warningLog);
         console.log(`⚠️ ${warningLog}`);
       });
       
@@ -395,7 +425,7 @@ async function searchLeadsWithPagination(
       if (allLeads.length >= minLeadsRequired) {
         const successLog = `✅ Found ${allLeads.length} leads (>= ${minLeadsRequired} required) after searching ${currentPage} page(s)`;
         console.log(successLog);
-        paginationLog.push(successLog);
+        note(successLog);
         return {
           allLeads,
           totalPagesSearched: currentPage,
@@ -412,7 +442,7 @@ async function searchLeadsWithPagination(
       if (!hasMorePages) {
         const endLog = `📄 No more pages available. Found ${allLeads.length} total leads after searching ${currentPage} page(s)`;
         console.log(endLog);
-        paginationLog.push(endLog);
+        note(endLog);
         return {
           allLeads,
           totalPagesSearched: currentPage,
@@ -428,7 +458,7 @@ async function searchLeadsWithPagination(
       const errorMessage = error instanceof Error ? error.message : String(error);
       const errorLog = `❌ Error on page ${currentPage}: ${errorMessage}`;
       console.error(errorLog);
-      paginationLog.push(errorLog);
+      note(errorLog);
       throw error;
     }
   }
@@ -436,7 +466,7 @@ async function searchLeadsWithPagination(
   // Reached max pages without finding enough leads
   const maxPagesLog = `🛑 Reached maximum pages limit (${maxPages}). Found ${allLeads.length} total leads after searching ${currentPage} page(s)`;
   console.log(maxPagesLog);
-  paginationLog.push(maxPagesLog);
+  note(maxPagesLog);
   
   return {
     allLeads,
@@ -477,6 +507,14 @@ export async function dailyProspectionWorkflow(
     throw new Error('No site ID provided');
   }
 
+  const bounded = patched('daily-prospection-bounded-io-v1');
+  if (bounded) {
+    id(site_id);
+    if (options.userId) id(options.userId);
+    if (![maxLeads, maxPages, minLeadsRequired, hoursThreshold].every(Number.isFinite) || typeof updateStatus !== 'boolean'
+      || (options.researchEnabled !== undefined && typeof options.researchEnabled !== 'boolean')) throw new Error('Invalid prospection options');
+  }
+  const logInput = bounded ? { site_id, hoursThreshold, maxLeads, updateStatus, maxPages, minLeadsRequired } : options;
   const searchAttributes: Record<string, string[]> = {
     site_id: [site_id],
   };
@@ -489,17 +527,19 @@ export async function dailyProspectionWorkflow(
   const workflowInfo_real = workflowInfo();
   const realWorkflowId = workflowInfo_real.workflowId;
   const realScheduleId = extractScheduleId(workflowInfo_real, options);
+  if (bounded && (typeof realScheduleId !== 'string' || realScheduleId.length > 1024)) throw new Error('Invalid schedule ID');
   const startTime = Date.now();
   
   console.log(`🎯 Starting daily prospection workflow for site ${site_id}`);
-  console.log(`📋 Options:`, JSON.stringify(options, null, 2));
+  console.log(`📋 Options:`, JSON.stringify(logInput, null, 2));
   console.log(`📋 REAL Workflow ID: ${realWorkflowId} (from Temporal)`);
   console.log(`📋 REAL Schedule ID: ${realScheduleId} (from ${realScheduleId === 'manual-execution' ? 'manual execution' : 'schedule'})`);
 
   // Validate and clean any stuck cron status records before execution
   console.log('🔍 Validating cron status before daily prospection execution...');
   
-  const cronValidation = await validateAndCleanStuckCronStatusActivity(
+  const checkCron = bounded ? compact.dailyProspectionCronCheckActivity : validateAndCleanStuckCronStatusActivity;
+  const cronValidation = await checkCron(
     'dailyProspectionWorkflow',
     site_id,
     24 // 24 hours threshold - daily prospection should not be stuck longer than 24h
@@ -518,7 +558,7 @@ export async function dailyProspectionWorkflow(
       workflowId: realWorkflowId,
       workflowType: 'dailyProspectionWorkflow',
       status: 'BLOCKED',
-      input: options,
+      input: logInput,
       error: `Workflow blocked: ${cronValidation.reason}`,
     });
 
@@ -527,7 +567,8 @@ export async function dailyProspectionWorkflow(
 
   // STEP 0: Validate workflow configuration
   console.log('🔐 Step 0: Validating workflow configuration...');
-  const configValidation = await validateWorkflowConfigActivity(
+  const checkGate = bounded ? compact.dailyProspectionGateActivity : validateWorkflowConfigActivity;
+  const configValidation = await checkGate(
     site_id,
     'leads_initial_cold_outreach'
   );
@@ -540,7 +581,7 @@ export async function dailyProspectionWorkflow(
       workflowId: realWorkflowId,
       workflowType: 'dailyProspectionWorkflow',
       status: 'BLOCKED',
-      input: options,
+      input: logInput,
       error: `Workflow is ${configValidation.activityStatus} in site settings`,
     });
 
@@ -563,11 +604,12 @@ export async function dailyProspectionWorkflow(
   const outreachActivity = patched('outreach-activity-configuration-v1')
     ? 'leads_initial_cold_outreach' as const : undefined;
   const outreachConfiguration = outreachActivity
-    ? await getOutreachConfigurationActivity({ site_id, activity_key: outreachActivity }) : undefined;
+    ? bounded ? await compact.dailyProspectionConfigActivity(site_id)
+      : await getOutreachConfigurationActivity({ site_id, activity_key: outreachActivity }) : undefined;
   if (outreachConfiguration && !outreachConfiguration.shouldExecute) {
     await logWorkflowExecutionActivity({
       workflowId: realWorkflowId, workflowType: 'dailyProspectionWorkflow', status: 'BLOCKED',
-      input: options, error: outreachConfiguration.reason,
+      input: logInput, error: outreachConfiguration.reason,
     });
     return {
       success: false, siteId: site_id, leadsFound: 0, leadsProcessed: 0, tasksCreated: 0,
@@ -598,7 +640,7 @@ export async function dailyProspectionWorkflow(
     workflowId: realWorkflowId,
     workflowType: 'dailyProspectionWorkflow',
     status: 'STARTED',
-    input: options,
+    input: logInput,
   });
 
   // Update cron status to indicate the workflow is running
@@ -643,7 +685,8 @@ export async function dailyProspectionWorkflow(
     
     // Validate that the site has email or WhatsApp channels configured
     const requireHealthyOutbound = patched('outbound-channel-health-gate-v1');
-    const channelsValidation = await validateCommunicationChannelsActivity(
+    const validateChannels = bounded ? compact.dailyProspectionChannelsActivity : validateCommunicationChannelsActivity;
+    const channelsValidation = await validateChannels(
       outreachActivity ? { site_id, requireHealthyOutbound: true, outreach_activity: outreachActivity }
         : requireHealthyOutbound ? { site_id, requireHealthyOutbound: true } : { site_id }
     );
@@ -702,7 +745,7 @@ export async function dailyProspectionWorkflow(
         workflowId: realWorkflowId,
         workflowType: 'dailyProspectionWorkflow',
         status: 'FAILED',
-        input: options,
+        input: logInput,
         error: errorMsg,
       });
       
@@ -720,37 +763,44 @@ export async function dailyProspectionWorkflow(
     console.log(`🏢 Step 1: Getting site information for ${site_id}...`);
     
     // Get site information to obtain site details
-    const siteResult = await getSiteActivity(site_id);
-    
-    if (!siteResult.success) {
-      const errorMsg = `Failed to get site information: ${siteResult.error}`;
-      console.error(`❌ ${errorMsg}`);
-      errors.push(errorMsg);
-      throw new Error(errorMsg);
-    }
-    
-    const site = siteResult.site!;
-    siteName = site.name;
-    siteUrl = site.url;
-    
-    console.log(`✅ Retrieved site information: ${siteName} (${siteUrl})`);
-
-    // Fetch settings to check if lead assignment is enabled
-    console.log(`⚙️ Step 1.5: Fetching settings for ${site_id}...`);
-    const settingsResult = await getSettingsActivity(site_id);
+    let site: { name: string; url: string; user_id: string };
     let assignLeadsEnabled = false;
-
-    if (settingsResult.success && settingsResult.settings?.activities?.assign_leads_to_team?.status === 'active') {
-      assignLeadsEnabled = true;
-      console.log(`✅ Lead assignment to team is ENABLED`);
+    if (bounded) {
+      ({ site, assignLeadsEnabled } = await compact.dailyProspectionContextActivity(site_id));
+      siteName = site.name;
+      siteUrl = site.url;
     } else {
-      console.log(`⚠️ Lead assignment to team is DISABLED or not configured`);
-      if (settingsResult.error) {
-        console.log(`   - Settings fetch error: ${settingsResult.error}`);
-      } else if (!settingsResult.settings?.activities?.assign_leads_to_team) {
-        console.log(`   - assign_leads_to_team not declared in settings`);
+      const siteResult = await getSiteActivity(site_id);
+
+      if (!siteResult.success) {
+        const errorMsg = `Failed to get site information: ${siteResult.error}`;
+        console.error(`❌ ${errorMsg}`);
+        errors.push(errorMsg);
+        throw new Error(errorMsg);
+      }
+
+      site = siteResult.site!;
+      siteName = site.name;
+      siteUrl = site.url;
+
+      console.log(`✅ Retrieved site information: ${siteName} (${siteUrl})`);
+
+      // Fetch settings to check if lead assignment is enabled
+      console.log(`⚙️ Step 1.5: Fetching settings for ${site_id}...`);
+      const settingsResult = await getSettingsActivity(site_id);
+
+      if (settingsResult.success && settingsResult.settings?.activities?.assign_leads_to_team?.status === 'active') {
+        assignLeadsEnabled = true;
+        console.log(`✅ Lead assignment to team is ENABLED`);
       } else {
-        console.log(`   - assign_leads_to_team.status = ${settingsResult.settings?.activities?.assign_leads_to_team?.status || 'undefined'}`);
+        console.log(`⚠️ Lead assignment to team is DISABLED or not configured`);
+        if (settingsResult.error) {
+          console.log(`   - Settings fetch error: ${settingsResult.error}`);
+        } else if (!settingsResult.settings?.activities?.assign_leads_to_team) {
+          console.log(`   - assign_leads_to_team not declared in settings`);
+        } else {
+          console.log(`   - assign_leads_to_team.status = ${settingsResult.settings?.activities?.assign_leads_to_team?.status || 'undefined'}`);
+        }
       }
     }
 
@@ -769,7 +819,7 @@ export async function dailyProspectionWorkflow(
         channelsValidation,
         site,
         outreachActivity,
-        outreachChannels
+        outreachChannels, undefined, bounded
       );
       
       // Extract results from pagination
@@ -849,7 +899,32 @@ export async function dailyProspectionWorkflow(
     }
 
     // Step 2.5: Send leads to sales agent for selection and prioritization
-    if (leadsFiltered > 0) {
+    if (bounded && leadsFiltered > 0) {
+      const context = { site_id, userId: options.userId || site.user_id, additionalData: {
+        outreach_activity: outreachActivity, siteName, siteUrl, workflowId: realWorkflowId, workflowType: 'dailyProspection',
+      } };
+      const ids = [...new Set<string>(leads.map(lead => lead.id))];
+      for (let start = 0; start < ids.length; start += RANK_BATCH) {
+        const leadIds = ids.slice(start, start + RANK_BATCH);
+        const rank = await compact.dailyProspectionRankActivity({ ...context, leadIds });
+        if (!rank.success) {
+          if (rank.critical) {
+            throw new Error(`Critical API error in Sales Agent API: ${rank.error}`);
+          }
+          errors.push(`Sales agent processing failed: ${rank.error}`);
+          selectedLeads.push(...leadIds);
+          continue;
+        }
+        selectedLeads.push(...rank.selectedLeads);
+        if (assignLeadsEnabled && rank.response.important_accounts.length) {
+          const assigned = await compact.dailyProspectionAssignActivity({ ...context, salesAgentResponse: rank.response });
+          if (assigned.success) {
+            assignedLeads.push(...assigned.assignedLeads);
+            notificationResults.push(...assigned.notificationResults);
+          } else errors.push(`Lead assignment failed: ${assigned.error}`);
+        }
+      }
+    } else if (leadsFiltered > 0) {
       console.log(`🎯 Step 2.5: Sending leads to sales agent for selection and prioritization...`);
       
       const salesAgentResult = await sendLeadsToSalesAgentActivity({
@@ -982,15 +1057,16 @@ export async function dailyProspectionWorkflow(
       });
       
       // Log successful completion
+      const completion = bounded ? summarize(result) : result;
       await logWorkflowExecutionActivity({
         workflowId: realWorkflowId,
         workflowType: 'dailyProspectionWorkflow',
         status: 'COMPLETED',
-        input: options,
-        output: result,
+        input: logInput,
+        output: completion,
       });
       
-      return result;
+      return completion;
     }
 
     // Use selected leads from sales agent, or fall back to all leads if no selection
@@ -1043,7 +1119,8 @@ export async function dailyProspectionWorkflow(
         if (updateStatus) {
           console.log(`📝 Step 3b: Updating lead status for: ${lead.name || lead.email}`);
           
-          const updateStatusResult = await updateLeadProspectionStatusActivity({
+          const setStatus = bounded ? compact.dailyProspectionStatusActivity : updateLeadProspectionStatusActivity;
+          const updateStatusResult = await setStatus({
             lead_id: lead.id,
             site_id: site_id,
             newStatus: 'contacted',
@@ -1114,7 +1191,8 @@ export async function dailyProspectionWorkflow(
     // Step 7.1: Check pending messages count before queuing new follow-ups
     console.log(`🔍 Step 7.1: Checking pending messages count for queue throttling...`);
     
-    const pendingMessagesCheck = await countPendingMessagesActivity({
+    const checkPending = bounded ? compact.dailyProspectionPendingActivity : countPendingMessagesActivity;
+    const pendingMessagesCheck = await checkPending({
       site_id: site_id
     });
     
@@ -1159,15 +1237,16 @@ export async function dailyProspectionWorkflow(
         });
 
         // Log successful completion
+        const completion = bounded ? summarize(result) : result;
         await logWorkflowExecutionActivity({
           workflowId: realWorkflowId,
           workflowType: 'dailyProspectionWorkflow',
           status: 'COMPLETED',
-          input: options,
-          output: result,
+          input: logInput,
+          output: completion,
         });
 
-        return result;
+        return completion;
       } else {
         console.log(`✅ Pending messages count (${pendingCount}) is below threshold (100) - proceeding with follow-up workflows`);
       }
@@ -1201,13 +1280,14 @@ export async function dailyProspectionWorkflow(
             break;
           }
           const extra = await searchLeadsWithPagination(options, searchPageLimit,
-            effectiveMaxLeads - followUpWorkflowsStarted, channelsValidation, site, outreachActivity, outreachChannels, nextPage);
+            effectiveMaxLeads - followUpWorkflowsStarted, channelsValidation, site, outreachActivity, outreachChannels, nextPage, bounded);
           nextPage = extra.nextPage;
           stoppedReason = extra.stopped;
           if (result.paginationInfo) {
             result.paginationInfo.totalPagesSearched = extra.totalPagesSearched;
             result.paginationInfo.stoppedReason = extra.stopped;
-            result.paginationInfo.paginationLog.push(...extra.paginationLog);
+            const remaining = SAMPLE - result.paginationInfo.paginationLog.length;
+            result.paginationInfo.paginationLog.push(...(bounded ? extra.paginationLog.slice(0, remaining) : extra.paginationLog));
             if (outreachChannels !== undefined) {
               if (result.paginationInfo.candidatesScanned !== undefined && extra.candidatesScanned !== undefined) {
                 result.paginationInfo.candidatesScanned += extra.candidatesScanned;
@@ -1236,7 +1316,8 @@ export async function dailyProspectionWorkflow(
         try {
           console.log(`📞 Starting follow-up workflow for lead: ${lead.name || lead.email} (ID: ${lead.id})`);
           
-          const followUpResult = await startLeadFollowUpWorkflowActivity({
+          const startFollowUp = bounded ? compact.dailyProspectionStartFollowUpActivity : startLeadFollowUpWorkflowActivity;
+          const followUpResult = await startFollowUp({
             lead_id: lead.id,
             site_id: site_id,
             userId: options.userId || site.user_id,
@@ -1353,15 +1434,16 @@ export async function dailyProspectionWorkflow(
     });
 
     // Log successful completion
+    const completion = bounded ? summarize(result) : result;
     await logWorkflowExecutionActivity({
       workflowId: realWorkflowId,
       workflowType: 'dailyProspectionWorkflow',
       status: 'COMPLETED',
-      input: options,
-      output: result,
+      input: logInput,
+      output: completion,
     });
 
-    return result;
+    return completion;
 
   } catch (error: unknown) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -1375,7 +1457,7 @@ export async function dailyProspectionWorkflow(
       activityName: 'dailyProspectionWorkflow',
       status: 'FAILED',
       lastRun: new Date().toISOString(),
-      errorMessage: errorMessage,
+      errorMessage: bounded ? text(errorMessage) : errorMessage,
       retryCount: 1
     });
 
@@ -1384,11 +1466,11 @@ export async function dailyProspectionWorkflow(
       workflowId: realWorkflowId,
       workflowType: 'dailyProspectionWorkflow',
       status: 'FAILED',
-      input: options,
-      error: errorMessage,
+      input: logInput,
+      error: bounded ? text(errorMessage) : errorMessage,
     });
 
     // Throw error to properly fail the workflow
-    throw new Error(`Daily prospection workflow failed: ${errorMessage}`);
+    throw new Error(`Daily prospection workflow failed: ${bounded ? text(errorMessage) : errorMessage}`);
   }
 }

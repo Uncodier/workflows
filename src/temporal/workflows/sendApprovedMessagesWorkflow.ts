@@ -27,6 +27,7 @@ const {
   updateTaskStatusToCompletedActivity,
   cleanupFailedFollowUpActivity,
   deferOutreachMessageActivity,
+  markOutreachUnverifiedActivity,
 } = proxyActivities<Activities>({
   startToCloseTimeout: '5 minutes',
   retry: RETRY_POLICIES.DATABASE,
@@ -64,6 +65,7 @@ export async function sendApprovedMessagesWorkflow(): Promise<any> {
   const useSnooze = patched('conversation-automation-snooze-v1');
   let skippedCount = 0;
   let deferredCount = 0;
+  let unverifiedCount = 0;
   let pendingCount = 0;
   const reconciliationNeeded: TemplateDeliveryMetadata[] = [];
 
@@ -130,6 +132,10 @@ export async function sendApprovedMessagesWorkflow(): Promise<any> {
     const deliveryContent = resolvedMessage.content;
     const messageId = msg.message_id;
     const managedOutreach = useConfiguredOutreach && (msg.custom_data?.outreach_activity !== undefined || !!resolveOutreachActivity(msg.custom_data));
+    const data = msg.custom_data || {};
+    const verifyOnly = managedOutreach && (data.outreach_delivery?.state === 'dispatching' || data.outreach_delivery?.state === 'sent' ||
+      !!(data.sent_at || data.provider_message_id || data.provider_call_id || data.external_message_id || data.agentmail_message_id ||
+      data.delivery?.success === true || data.delivery?.details?.message_id || data.delivery?.details?.api_messageId)) && patched('outreach-verify-only-v1');
     const routedChild = dispatch === 'whatsapp-child' && !managedOutreach && !exactConnection && !media.media_url
       && !msg.custom_data?.audio_delivery && !msg.custom_data?.native_media_delivery
       && (msg.custom_data?.response_format === undefined || msg.custom_data.response_format === 'text')
@@ -145,19 +151,29 @@ export async function sendApprovedMessagesWorkflow(): Promise<any> {
     try {
       // Routed text checks suppression in the API (also on every poll). The
       // legacy guard may write skipped on a message with a prior routed attempt.
-      if (useSnooze && !routedChild) {
+      if (useSnooze && !routedChild && !verifyOnly) {
         const guard = await checkConversationAutomationActivity({ site_id: msg.site_id, conversation_id: msg.conversation_id, message_id: messageId });
         if (guard.skipped) { skippedCount++; return false; }
       }
-      if (resolvedMessage.unresolved.length > 0) {
+      if (resolvedMessage.unresolved.length > 0 && !verifyOnly) {
         throw new Error(
           `Unresolved delivery placeholders: ${resolvedMessage.unresolved.join(', ')}`
         );
       }
       if (managedOutreach) {
-        const result = await sendOutreachMessageActivity({ site_id: msg.site_id, message_id: messageId });
+        const result = await sendOutreachMessageActivity({ site_id: msg.site_id, message_id: messageId, ...(verifyOnly ? { verify_only: true as const } : {}) });
         if (result.skipped) { skippedCount++; return false; }
         if (!result.success) {
+          if (result.reason === 'delivery_unverified' && result.deferred === false && patched('outreach-terminal-unverified-v1')) {
+            // A verifier result is not a failed send. Never enter generic
+            // cleanup/deferral, even if storing this decision fails or races.
+            try {
+              if (await markOutreachUnverifiedActivity({ site_id: msg.site_id, conversation_id: msg.conversation_id,
+                message_id: messageId, attemptId: result.attemptId, receiptFingerprint: result.receiptFingerprint,
+                verificationReason: result.verification?.reason || result.verification?.state })) unverifiedCount++;
+            } catch (error) { console.error('Could not persist outreach verification result', messageId, error); }
+            return false;
+          }
           await deferOutreachMessageActivity({
             site_id: msg.site_id,
             conversation_id: msg.conversation_id,
@@ -564,9 +580,10 @@ export async function sendApprovedMessagesWorkflow(): Promise<any> {
   const results = [...await regularResultsPromise, ...voiceCallResults];
 
   const successCount = results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
-  const failedCount = results.filter((r) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value === false)).length - deferredCount - pendingCount - skippedCount;
+  const failedCount = results.filter((r) => r.status === 'rejected' || (r.status === 'fulfilled' && r.value === false)).length - deferredCount - pendingCount - skippedCount - unverifiedCount;
 
   return { processed: messages.length, success: successCount, failed: failedCount, deferred: deferredCount,
+    ...(unverifiedCount ? { unverified: unverifiedCount } : {}),
     ...(useSnooze ? { skipped: skippedCount } : {}),
     ...(useTemplatePolling ? { pending: pendingCount } : {}),
     ...(reconciliationNeeded.length ? { needs_reconciliation: reconciliationNeeded } : {}) };
