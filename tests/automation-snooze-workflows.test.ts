@@ -24,7 +24,7 @@ const email: any = { summary: 'Help', original_text: 'Help', site_id: 'site', us
 const outbound = { site_id: 'site', conversation_id: 'conversation', message_id: 'message', message: 'Reply',
   email: 'lead@example.test', subject: 'Reply', phone_number: 'recipient', channel: 'whatsapp', to: 'recipient' };
 beforeEach(() => {
-  jest.resetAllMocks(); mockPatched.mockReturnValue(true);
+  jest.resetAllMocks(); mockPatched.mockImplementation(id => id !== 'whatsapp-routed-zavu-template-wake-v1');
   mockActivities.sendCustomerSupportMessageActivity.mockResolvedValue({ success: true, data });
   mockActivities.processAnalysisDataActivity.mockResolvedValue({ shouldProcess: true, processedData: email });
   mockActivities.validateWorkflowConfigActivity.mockResolvedValue({ shouldProceed: true, isValid: true });

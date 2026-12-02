@@ -5,6 +5,10 @@ export interface RoutedWhatsAppTextRequest {
   message_id: string;
 }
 
+export const ZAVU_TEMPLATE_APPROVED_SIGNAL = 'zavuRoutedWhatsAppTemplateApproved';
+export type RoutedTextWorkflowOwner = { workflow_id: string; run_id: string };
+export type ZavuTemplateWake = { message_id: string; template_id: string; connection_id: string };
+
 export interface RoutedWhatsAppTextReceipt {
   message_id: string; // Always the saved, local message ID.
   status: 'accepted' | 'template_pending' | 'failed' | 'needs_reconciliation' | 'skipped';

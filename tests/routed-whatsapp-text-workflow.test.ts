@@ -4,8 +4,9 @@ jest.mock('@temporalio/workflow', () => ({ ...jest.requireActual('@temporalio/wo
   proxyActivities: (options: any) => new Proxy({}, { get: (_, name: string) => (...args: unknown[]) => {
     mockOptions(name, options.retry.maximumAttempts); return mockActivities[name](...args);
   } }), patched: jest.fn(), sleep: jest.fn(), upsertSearchAttributes: jest.fn(), startChild: jest.fn(),
+  condition: jest.fn(), setHandler: jest.fn(), workflowInfo: () => ({ workflowId: 'workflow', runId: 'run' }),
 }));
-import { CancelledFailure, patched, sleep, startChild } from '@temporalio/workflow';
+import { CancelledFailure, condition, patched, setHandler, sleep, startChild } from '@temporalio/workflow';
 import { sendWhatsappFromAgent } from '../src/temporal/workflows/sendWhatsappFromAgentWorkflow';
 import { sendApprovedMessagesWorkflow } from '../src/temporal/workflows/sendApprovedMessagesWorkflow';
 
@@ -22,11 +23,56 @@ const fetchSaved = mockActivities.fetchRecordByTableAndIdActivity;
 const legacy = mockActivities.sendWhatsAppFromAgentActivity;
 beforeEach(() => {
   jest.resetAllMocks();
-  (patched as jest.Mock).mockReturnValue(true);
+  (patched as jest.Mock).mockImplementation(id => id !== 'whatsapp-routed-zavu-template-wake-v1');
   fetchSaved.mockResolvedValue({ id: 'saved', conversation_id: 'conversation', content: 'refreshed' });
   routed.mockResolvedValue(accepted);
   legacy.mockResolvedValue({ success: true, messageId: 'old-receipt', recipient: 'legacy recipient' });
   mockActivities.updateMessageStatusToSentActivity.mockResolvedValue({ success: true });
+});
+
+test('a matching Zavu approval wakes the same workflow once without consuming the scheduled poll', async () => {
+  (patched as jest.Mock).mockReturnValue(true);
+  const zavuPending = { ...pending, provider: 'zavu' };
+  const signal = { message_id: ids.message_id, template_id: pending.template_id, connection_id: pending.connection_id };
+  routed.mockResolvedValueOnce(zavuPending).mockResolvedValueOnce(zavuPending).mockResolvedValueOnce(accepted);
+  (condition as jest.Mock).mockImplementation(async (ready, timeout) => {
+    expect(timeout).toBeGreaterThan(0);
+    const handler = (setHandler as jest.Mock).mock.calls[0][1];
+    handler({ ...signal, message_id: 'another-message' });
+    handler({ ...signal, template_id: 'another-template' });
+    handler({ ...signal, connection_id: 'another-connection' });
+    expect(ready()).toBe(false);
+    handler(signal);
+    handler(signal);
+    return ready();
+  });
+  (sleep as jest.Mock).mockImplementation(async () => { expect(routed).toHaveBeenCalledTimes(2); });
+  expect(await sendWhatsappFromAgent(manual)).toMatchObject(accepted);
+  expect(routed.mock.calls).toEqual(Array(3).fill([ids, { workflow_id: 'workflow', run_id: 'run' }]));
+  expect(condition).toHaveBeenCalledTimes(1);
+  expect(sleep).toHaveBeenCalledTimes(1);
+});
+
+test('Zavu still checks approval on the timer when no webhook arrives', async () => {
+  (patched as jest.Mock).mockReturnValue(true);
+  routed.mockResolvedValueOnce({ ...pending, provider: 'zavu' });
+  (condition as jest.Mock).mockResolvedValue(false);
+  expect(await sendWhatsappFromAgent(manual)).toMatchObject(accepted);
+  expect(condition).toHaveBeenCalledTimes(1);
+  expect(routed).toHaveBeenCalledTimes(2);
+});
+
+test('buffers an approval delivered before the first activity finishes submitting the template', async () => {
+  (patched as jest.Mock).mockReturnValue(true);
+  routed.mockImplementationOnce(async () => {
+    (setHandler as jest.Mock).mock.calls[0][1]({ message_id: ids.message_id, template_id: pending.template_id,
+      connection_id: pending.connection_id });
+    return { ...pending, provider: 'zavu' };
+  });
+  (condition as jest.Mock).mockImplementation(async ready => ready());
+  expect(await sendWhatsappFromAgent(manual)).toMatchObject(accepted);
+  expect(routed).toHaveBeenCalledTimes(2);
+  expect(sleep).not.toHaveBeenCalled();
 });
 function expectNoLegacyWrites() {
   for (const name of ['updateMessageStatusToSentActivity', 'updateMessageTimestampActivity', 'cleanupFailedFollowUpActivity',

@@ -222,9 +222,11 @@ export interface SendWhatsAppFromAgentResult extends AutomationSkipMetadata {
 /** One HTTP attempt. The router resolves the saved recipient, checks suppression,
  * and owns CAS on the receipt/status; the legacy worker guard can write messages.
  */
-export async function sendRoutedWhatsAppTextActivity(request: RoutedWhatsAppTextRequest): Promise<RoutedWhatsAppTextReceipt> {
-  const body = savedTextIdentity(request);
-  if (!body) throw ApplicationFailure.nonRetryable('Missing saved WhatsApp identity', 'WHATSAPP_ROUTED_TEXT_INVALID_INPUT');
+export async function sendRoutedWhatsAppTextActivity(request: RoutedWhatsAppTextRequest,
+  owner?: import('../utils/routedWhatsAppText').RoutedTextWorkflowOwner): Promise<RoutedWhatsAppTextReceipt> {
+  const id = savedTextIdentity(request);
+  if (!id) throw ApplicationFailure.nonRetryable('Missing saved WhatsApp identity', 'WHATSAPP_ROUTED_TEXT_INVALID_INPUT');
+  const body = owner ? { ...id, workflow_owner: owner } : id;
   try {
     const response = await apiService.request<unknown>('/api/agents/whatsapp/sendRoutedText', {
       method: 'POST', body, timeout: 110_000, strictReceipt: true,

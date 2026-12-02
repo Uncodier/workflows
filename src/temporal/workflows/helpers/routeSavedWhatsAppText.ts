@@ -1,8 +1,9 @@
-import { isCancellation, patched, proxyActivities, sleep } from '@temporalio/workflow';
+import { condition, defineSignal, isCancellation, patched, proxyActivities, setHandler, sleep, workflowInfo } from '@temporalio/workflow';
 import type * as activities from '../../activities';
 import { ACTIVITY_TIMEOUTS, RETRY_POLICIES } from '../../config/timeouts';
 import { RECOVERABLE_TEMPLATE_POLL_DELAYS } from '../../utils/templateDelivery';
 import { parseRoutedTextReceipt, routedTextPollBinding, type RoutedWhatsAppTextReceipt, type RoutedWhatsAppTextRequest } from '../../utils/routedWhatsAppText';
+import { ZAVU_TEMPLATE_APPROVED_SIGNAL, type ZavuTemplateWake } from '../../utils/routedWhatsAppText';
 
 const { sendRoutedWhatsAppTextActivity } = proxyActivities<typeof activities>({
   startToCloseTimeout: ACTIVITY_TIMEOUTS.WHATSAPP_OPERATIONS,
@@ -57,8 +58,20 @@ async function recover(request: RoutedWhatsAppTextRequest, previous: RoutedWhats
  */
 export async function routeSavedWhatsAppText(request: RoutedWhatsAppTextRequest): Promise<RoutedWhatsAppTextReceipt> {
   const useRecovery = patched('whatsapp-routed-text-poll-recovery-v1');
+  const useWake = patched('whatsapp-routed-zavu-template-wake-v1');
+  const info = useWake ? workflowInfo() : undefined;
+  const owner = info && { workflow_id: info.workflowId, run_id: info.runId };
+  const approvals = new Set<string>();
+  const wakeKey = (template: string, connection: string) => JSON.stringify([template, connection]);
+  const consumed = new Set<string>();
+  if (useWake) setHandler(defineSignal<[ZavuTemplateWake]>(ZAVU_TEMPLATE_APPROVED_SIGNAL), signal => {
+    if (signal?.message_id !== request.message_id || typeof signal.template_id !== 'string'
+      || typeof signal.connection_id !== 'string' || approvals.size >= 32) return;
+    approvals.add(wakeKey(signal.template_id, signal.connection_id));
+  });
   let pending: RoutedWhatsAppTextReceipt | undefined;
   let observing = false;
+  let nextPollAt: number | undefined;
   for (let poll = 0; ; poll++) {
     const lastPoll = poll === RECOVERABLE_TEMPLATE_POLL_DELAYS.length;
     let result: RoutedWhatsAppTextReceipt;
@@ -66,7 +79,8 @@ export async function routeSavedWhatsAppText(request: RoutedWhatsAppTextRequest)
       result = await recover(request, pending, lastPoll, 'routed_text_receipt_unconfirmed');
     } else {
       try {
-        result = parseRoutedTextReceipt(await sendRoutedWhatsAppTextActivity(request), request.message_id);
+        result = parseRoutedTextReceipt(await (owner ? sendRoutedWhatsAppTextActivity(request, owner)
+          : sendRoutedWhatsAppTextActivity(request)), request.message_id);
       } catch (error) {
         if (isCancellation(error)) throw error;
         if (!useRecovery) return { ...pending, message_id: request.message_id, success: false, status: 'needs_reconciliation',
@@ -77,7 +91,8 @@ export async function routeSavedWhatsAppText(request: RoutedWhatsAppTextRequest)
     observing = useRecovery && result.recovery_action === 'observe';
     if (observing) {
       if (lastPoll) return { ...result, recovery_action: undefined, reconciliation_persisted: false, reason: 'routed_text_attempt_still_active' };
-      await sleep(RECOVERABLE_TEMPLATE_POLL_DELAYS[poll]);
+      await sleep(nextPollAt === undefined ? RECOVERABLE_TEMPLATE_POLL_DELAYS[poll] : Math.max(1, nextPollAt - Date.now()));
+      nextPollAt = undefined;
       continue; // Never POST on a timer for an in-flight or late HTTP attempt.
     }
     if (result.status !== 'template_pending') return result;
@@ -86,7 +101,22 @@ export async function routeSavedWhatsAppText(request: RoutedWhatsAppTextRequest)
       if (useRecovery) return recover(request, pending, true, 'template_polling_exhausted');
       return { ...pending, success: false, status: 'needs_reconciliation', reason: 'template_polling_exhausted' };
     }
-    await sleep(RECOVERABLE_TEMPLATE_POLL_DELAYS[poll]);
+    if (useWake && pending.provider === 'zavu' && pending.template_id && pending.connection_id) {
+      const key = wakeKey(pending.template_id, pending.connection_id);
+      const delay = poll === 0 ? 60_000 : poll === 1 ? 1_800_000 : 3_600_000;
+      nextPollAt ??= Date.now() + delay;
+      const remaining = nextPollAt - Date.now();
+      if (remaining > 0 && !consumed.has(key) && await condition(() => approvals.has(key), remaining)) {
+        consumed.add(key);
+        // A webhook advances a check, not the deadline or the polling budget.
+        poll--;
+        continue;
+      }
+      if (remaining > 0 && consumed.has(key)) await sleep(remaining);
+    } else {
+      await sleep(nextPollAt === undefined ? RECOVERABLE_TEMPLATE_POLL_DELAYS[poll] : Math.max(1, nextPollAt - Date.now()));
+    }
+    nextPollAt = undefined;
   }
 }
 
